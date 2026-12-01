@@ -313,6 +313,7 @@ class Transformer(torch.nn.Module):
             )
         self.ln_final = RMSNorm(d_model, 1e-5, device, dtype)
         self.lm_head = Linear(d_model, vocab_size)
+        self.context_length = context_length
 
     def load_weight(self, weights: dict[str, torch.Tensor]):
         self.load_state_dict(weights)
