@@ -1,6 +1,7 @@
 from math import cos, sin, sqrt
 
 from einops import einsum, rearrange
+import torch.cuda.nvtx as nvtx
 import torch
 from jaxtyping import Float, Int, Bool
 
@@ -204,6 +205,36 @@ def scaled_dot_product_attention(
     score = softmax(dot_product, dim = -1)
     return einsum(score, V, " ... q k, ... k d_v-> ... q d_v")
 
+@nvtx.range("scaled dot product attention")
+def annotated_scaled_dot_product_attention(
+        Q: Float[torch.Tensor, " ... q d_k"],
+        K: Float[torch.Tensor, " ... k d_k"],
+        V: Float[torch.Tensor, " ... k d_v"],
+        mask: Bool[torch.Tensor, " ... q k"] | None = None,
+    ) -> Float[torch.Tensor, " ... q d_v"]:
+    d_k = Q.shape[-1]
+
+    with nvtx.range("computing attention scores"):
+        dot_product = einsum(Q, K, " ... q d_k, ... k d_k-> ... q k")
+        # scale
+        dot_product = dot_product / sqrt(d_k)
+
+    if mask is not None:
+        factory_kwargs = {"device": Q.device, "dtype": Q.dtype}
+        dot_product = torch.where(
+            mask,
+            dot_product,
+            # -inf becomes zero after softmax
+            torch.tensor(float("-inf"), **factory_kwargs)
+        )
+
+    with nvtx.range("computing softmax"):
+        score = softmax(dot_product, dim = -1)
+
+    with nvtx.range("final matmul"):
+        attn = einsum(score, V, " ... q k, ... k d_v-> ... q d_v")
+
+    return attn
 class MultiHeadSelfAttention(torch.nn.Module):
     def __init__(self, d_model: int, num_heads: int, max_seq_len: int, theta: float, device = None, dtype = None):
         super().__init__()
@@ -305,6 +336,7 @@ class TransformerBlock(torch.nn.Module):
 class Transformer(torch.nn.Module):
     def __init__(self, vocab_size: int, context_length: int, d_model: int, num_layers: int, num_heads: int, d_ff: int, rope_theta: float, device = None, dtype = None) -> None:
         super().__init__()
+        self.context_length = context_length
         self.token_embeddings = Embedding(vocab_size, d_model, device, dtype)
         self.layers = torch.nn.ModuleList()
         for _ in range(num_layers):
@@ -313,7 +345,6 @@ class Transformer(torch.nn.Module):
             )
         self.ln_final = RMSNorm(d_model, 1e-5, device, dtype)
         self.lm_head = Linear(d_model, vocab_size)
-        self.context_length = context_length
 
     def load_weight(self, weights: dict[str, torch.Tensor]):
         self.load_state_dict(weights)

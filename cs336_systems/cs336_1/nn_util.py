@@ -11,9 +11,20 @@ def softmax(x: Float[torch.Tensor, " ..."], dim: int, temperature: float = 1.0) 
     sum = torch.sum(exp, dim = dim, keepdim=True)
     return exp / sum
 
+def log_softmax(x: Float[torch.Tensor, " ..."], dim: int = -1) -> Float[torch.Tensor, " ..."]:
+    x_max = torch.max(x, dim = dim, keepdim = True)[0]
+    x = x - x_max
+    return x - torch.log(torch.sum(torch.exp(x), dim=dim, keepdim=True))
+
 def cross_entropy(inputs: Float[torch.Tensor, " batch vocab"], targets: Int[torch.Tensor, " batch"]) -> Float[torch.Tensor, ""]:
-    max = torch.max(inputs, dim = -1, keepdim = True).values
-    inputs = inputs - max
+    negative_log_softmax = -log_softmax(inputs)
+    # 目标 token 的索引在最后一维 vocab 上，所以 gather 时按 dim=-1 取索引
+    # gather 要求输入和索引的维度相同，所以用 unsqueeze(-1) 补齐最后一维 (batch -> batch 1)，表示每个位置只选1个类别，即目标 token
+    return torch.mean(torch.gather(negative_log_softmax, dim=-1, index=targets.unsqueeze(-1)))
+
+def cross_entropy_wrong_dim(inputs: Float[torch.Tensor, " batch vocab"], targets: Int[torch.Tensor, " batch"]) -> Float[torch.Tensor, ""]:
+    x_max = torch.max(inputs, dim = -1, keepdim = True)[0]
+    inputs = inputs - x_max
 
     target_logits = torch.gather(inputs, dim = 1, index = targets.unsqueeze(1))
 
