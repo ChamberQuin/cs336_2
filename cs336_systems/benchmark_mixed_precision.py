@@ -26,7 +26,8 @@ class ToyModel(nn.Module):
 if __name__ == "__main__":
     model = ToyModel(10, 10)
     device = "cuda"
-    dtype = torch.float32
+    dtype = torch.float16
+    # dtype = torch.bf16
     model.to(device)
 
     with torch.autocast(device_type=device, dtype=dtype):
