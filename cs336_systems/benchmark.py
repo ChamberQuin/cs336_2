@@ -1,4 +1,5 @@
 
+from contextlib import nullcontext
 from copy import deepcopy
 from functools import wraps
 import statistics
@@ -10,6 +11,7 @@ import matplotlib.pyplot as plt
 
 from cs336_systems.cs336_1.model import Transformer
 from cs336_systems.cs336_1.nn_util import cross_entropy
+from cs336_systems.cs336_1.optimizer import AdamW
 from cs336_systems.util import is_cuda_available
 import cs336_systems.cs336_1.model as model_module
 
@@ -19,8 +21,11 @@ CONTEXT_LENGTH = 512
 ROPE_THETA = 10000.0
 DEVICE = "cuda" if is_cuda_available() else "cpu"
 
-WARMUP_ITER = 5
-ENABLE_ANNOTATED_SCALED_DOT_PRODUCT_ATTENTION = True
+WARMUP_ITER = 3
+EXECUTION_ROUND = 5
+ENABLE_ANNOTATED_SCALED_DOT_PRODUCT_ATTENTION = False
+ENABLE_MIXED_PRECISION = True
+ENABLE_MEMORY_PROFILE = False
 
 small_model_conf = {
     "d_model": 768,
@@ -70,13 +75,14 @@ model_confs = {
 
 def init_lm(d_model, d_ff, num_layers, num_heads, context_length):
     lm = Transformer(VOCAB_SIZE, context_length, d_model, num_layers, num_heads, d_ff, ROPE_THETA, DEVICE)
+    lm.to(DEVICE)
     return lm
 
 def generate_batch(context_length: int, batch_size = BATCH_SIZE, device = DEVICE):
     return torch.randint(low=0, high=VOCAB_SIZE, size=(batch_size, context_length), device=device)
 
 # func: call torch.cuda.synchronize() after each step
-def benchmark_fn(func, func_name, warmup_iters=WARMUP_ITER, execution_rounds=10, should_print=True):
+def benchmark_fn(func, func_name, warmup_iters=WARMUP_ITER, execution_rounds=3, should_print=True):
     for i in range(warmup_iters):
         func()
 
@@ -96,75 +102,145 @@ def timeit_perf(sync_cuda = True, verbose = True):
     def decorator(fn):
         @wraps(fn)
         def wrapper(*args, **kwargs):
-            if sync_cuda and is_cuda_available():
-                torch.cuda.synchronize()
-            start = timeit.default_timer()
-            result = fn(*args, **kwargs)
-            if sync_cuda and is_cuda_available():
-                torch.cuda.synchronize()
+            if is_cuda_available():
+                if sync_cuda:
+                    torch.cuda.synchronize()
+                
+                if ENABLE_MEMORY_PROFILE:
+                    torch.cuda.memory._record_memory_history(max_entries = 1000000)
+
+                if ENABLE_MIXED_PRECISION:
+                    with torch.autocast(DEVICE, dtype=torch.bfloat16):
+                        start = timeit.default_timer()
+                        result = fn(*args, **kwargs)
+                else:
+                    start = timeit.default_timer()
+                    result = fn(*args, **kwargs)
+
+                if sync_cuda:
+                    torch.cuda.synchronize()
+                
+                if ENABLE_MEMORY_PROFILE:
+                    torch.cuda.memory._record_memory_history(enabled=None)
+                    torch.cuda.memory._dump_snapshot("memory_snapshot_.pickle")
+            else:
+                start = timeit.default_timer()
+                result = fn(*args, **kwargs)
+
             elapsed = timeit.default_timer() - start
+
             if verbose:
                 print(f"[{fn.__name__}] elapsed {elapsed:6f} sec")
+
             return elapsed
         return wrapper
     return decorator
 
 @timeit_perf(sync_cuda=True, verbose=True)
-def forward_pass(lm, data):
-    lm.forward(data)
+def forward_pass(lm, data, context_manager):
+    with context_manager:
+        lm.forward(data)
 
-def benchmark_forward(lm):
+@torch.no_grad()
+def benchmark_forward(lm, context_manager = nullcontext()):
     context_length = lm.context_length
     data = generate_batch(context_length)
-    func = lambda: forward_pass(lm, data)
+    func = lambda: forward_pass(lm, data, context_manager)
     return benchmark_fn(func, "forward_pass")
 
 @timeit_perf(sync_cuda=True, verbose=True)
-def backward_pass(lm, x, y):
-    y_pred = lm.forward(x)
-    loss = cross_entropy(y_pred, y)
-    loss.backward()
+def backward_pass(lm, x, y, context_manager):
+    with context_manager:
+        y_pred = lm.forward(x)
+        loss = cross_entropy(y_pred, y)
+        loss.backward()
 
-def benchmark_backward(lm):
+def benchmark_backward(lm, context_manager = nullcontext()):
     context_length = lm.context_length
     x = generate_batch(context_length)
     y = generate_batch(context_length)
-    func = lambda: backward_pass(lm, x, y)
+    func = lambda: backward_pass(lm, x, y, context_manager)
     return benchmark_fn(func, "backward_pass")
 
-# 输入格式 {"model": [], "fwd": [], "bwd": []}
+# 输入格式: {"small": {"fp32": {"fwd": 1, "bwd": 2}, "bf16": {"fwd": 1, "bwd": 2}}}
 def plot_benchmark(data_frame):
-    df = pd.DataFrame(data_frame)
-    print(df)
+    df = pd.json_normalize(list(data_frame.values()), sep="/")
+    df.index = list(data_frame.keys())
 
-    ax = df.plot.bar(
-        x="model",
-        y=["fwd", "bwd"],
+    cols = ["fp32/fwd", "fp32/bwd", "fp16/fwd", "fp16/bwd", "bf16/fwd", "bf16/bwd"]
+    ax = df[cols].plot.bar(
         figsize=(8, 4),
         rot=0,
         stacked=False,
     )
+
+    ax.set_xlabel("Model")
     ax.set_ylabel("Time(s)")
-    ax.set_title("Model Benchmark")
-    ax.legend(["Forward", "Backward"])
+    ax.legend(title="dtype / phrase")
+    ax.grid(axis="y", alpha=0.25)
+    ax.set_axisbelow(True)
+
     # 自动调整布局
     plt.tight_layout()
     plt.savefig("model_benchmark.png", dpi=160)
     plt.close()
 
-def benchmark_model_list():
-    results = {"model": [], "fwd": [], "bwd":[]}
+def benchmark_mixed_precision():
+    # model -> dtype -> phrase
+    results: dict[str, dict[str, dict[str, float]]] = {}
 
     for model_name, model_conf in model_confs.items():
+        results[model_name] = {}
         model_conf = deepcopy(model_conf)
+        model_conf["context_length"] = 128
+        
         lm = init_lm(**model_conf)
+
         fwd_avg = benchmark_forward(lm)
         bwd_avg = benchmark_backward(lm)
-        results["model"].append(model_name)
-        results["fwd"].append(fwd_avg)
-        results["bwd"].append(bwd_avg)
+        results[model_name]["fp32"] = {"fwd": fwd_avg, "bwd": bwd_avg}
 
+        context_manager = torch.autocast(device_type=DEVICE, dtype=torch.float16)
+        fwd_avg = benchmark_forward(lm, context_manager)
+        bwd_avg = benchmark_backward(lm, context_manager)
+        results[model_name]["fp16"] = {"fwd": fwd_avg, "bwd": bwd_avg}
+
+        context_manager = torch.autocast(device_type=DEVICE, dtype=torch.bfloat16)
+        fwd_avg = benchmark_forward(lm, context_manager)
+        bwd_avg = benchmark_backward(lm, context_manager)
+        results[model_name]["bf16"] = {"fwd": fwd_avg, "bwd": bwd_avg}
+
+    print(f"results: {results}")
     plot_benchmark(results)
+
+def benchmark_memory():
+    model_conf = deepcopy(xl_model_conf)
+    context_length = 128
+    model_conf["context_length"] = context_length
+    
+    lm = init_lm(**model_conf)
+    optimizer = AdamW(lm.parameters)
+    
+    x = generate_batch(context_length)
+    y = generate_batch(context_length)
+
+    for _ in range(5):
+        y_pred = lm.forward(x)
+        loss = cross_entropy(y_pred, y)
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+    
+    torch.cuda.memory._record_memory_history(max_entries = 1000000)
+    with torch.autocast(device_type=DEVICE, dtype=torch.bfloat16):
+        for _ in range(5):
+            y_pred = lm.forward(x)
+            loss = cross_entropy(y_pred, y)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+    torch.cuda.memory._dump_snapshot("memory_snapshot_small.pickle")
+    torch.cuda.memory._record_memory_history(enabled=None)
 
 def swap_scaled_dot_product_attention():
     if ENABLE_ANNOTATED_SCALED_DOT_PRODUCT_ATTENTION:
@@ -179,5 +255,6 @@ if __name__ == "__main__":
 
     # benchmark_forward(lm)
     # benchmark_backward(lm)
-    benchmark_model_list()
+    benchmark_mixed_precision()
+    # benchmark_memory()
     

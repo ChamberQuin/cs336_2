@@ -32,6 +32,7 @@ package = true
 python-preference = "managed"
 
 [tool.uv.sources]
+torch = [{ index = "pytorch-cu126", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" }]
 cs336-basics = { path = "./cs336-basics", editable = true } # Change this path to your assignment1-basics repo you want to use your own implementation!
 
 
@@ -56,3 +57,8 @@ line-length = 180
 [tool.ruff.lint]
 extend-select = ["UP"]
 ignore = ["F722"]
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
