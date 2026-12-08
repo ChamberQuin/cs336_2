@@ -3,6 +3,7 @@ from math import cos, sin, sqrt
 from einops import einsum, rearrange
 import torch.cuda.nvtx as nvtx
 import torch
+from torch.utils.checkpoint import checkpoint
 from jaxtyping import Float, Int, Bool
 
 from cs336_systems.cs336_1.nn_util import softmax
@@ -351,8 +352,25 @@ class Transformer(torch.nn.Module):
 
     def forward(self, in_indices: Int[torch.Tensor, " batch seq_len"]) -> Float[torch.Tensor, " batch seq_len vocab_size"]:
         x = self.token_embeddings.forward(in_indices)
-        for layer in self.layers:
-            x = layer.forward(x)
-        x = self.ln_final.forward(x)
-        x = self.lm_head.forward(x)
+        with torch.autograd.graph.saved_tensors_hooks(pack_hook, unpack_hook):
+            for layer in self.layers:
+                x = checkpoint(layer.forward, x, use_reentrant=False)
+                # x = layer.forward(x)
+            x = self.ln_final.forward(x)
+            x = self.lm_head.forward(x)
         return x
+
+total_size_bytes = 0
+def pack_hook(t):
+    if isinstance(t, torch.nn.Parameter): # Skip logging parameters to avoid double counting
+        return t
+    global total_size_bytes
+    shape, dtype, grad_fn = t.shape, t.dtype, t.grad_fn
+    total_size_bytes += t.numel() * t.element_size()
+    print(f"Saving residual: {shape=}, {dtype=}, {grad_fn=}")
+    return t
+
+def unpack_hook(t):
+    shape, dtype, grad_fn = t.shape, t.dtype, t.grad_fn
+    print(f"Loading residual: {shape=}, {dtype=}, {grad_fn=}")
+    return t

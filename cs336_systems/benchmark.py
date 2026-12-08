@@ -214,17 +214,17 @@ def benchmark_mixed_precision():
     plot_benchmark(results)
 
 def benchmark_memory():
-    model_conf = deepcopy(xl_model_conf)
+    model_conf = deepcopy(small_model_conf)
     context_length = 128
     model_conf["context_length"] = context_length
     
     lm = init_lm(**model_conf)
-    optimizer = AdamW(lm.parameters)
+    optimizer = AdamW(lm.parameters())
     
     x = generate_batch(context_length)
     y = generate_batch(context_length)
 
-    for _ in range(5):
+    for _ in range(1):
         y_pred = lm.forward(x)
         loss = cross_entropy(y_pred, y)
         optimizer.zero_grad()
@@ -233,12 +233,13 @@ def benchmark_memory():
     
     torch.cuda.memory._record_memory_history(max_entries = 1000000)
     with torch.autocast(device_type=DEVICE, dtype=torch.bfloat16):
-        for _ in range(5):
+        for _ in range(3):
             y_pred = lm.forward(x)
             loss = cross_entropy(y_pred, y)
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
+
     torch.cuda.memory._dump_snapshot("memory_snapshot_small.pickle")
     torch.cuda.memory._record_memory_history(enabled=None)
 
@@ -255,6 +256,5 @@ if __name__ == "__main__":
 
     # benchmark_forward(lm)
     # benchmark_backward(lm)
-    benchmark_mixed_precision()
-    # benchmark_memory()
-    
+    # benchmark_mixed_precision()
+    benchmark_memory()

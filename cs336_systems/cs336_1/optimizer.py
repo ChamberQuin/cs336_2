@@ -48,5 +48,3 @@ def lr_cosine_schedule(t: int, lr_max: float, lr_min: float, t_w: int, t_c: int)
         return lr_min + 0.5 * (1 + cos((t - t_w) / (t_c - t_w) * pi)) * (lr_max - lr_min)
     else:
         return lr_min
-
-
