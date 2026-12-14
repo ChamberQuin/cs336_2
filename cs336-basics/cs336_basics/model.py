@@ -14,6 +14,7 @@ from jaxtyping import Bool, Float, Int
 from torch import Tensor
 
 from cs336_basics.nn_utils import softmax
+from torch.utils.checkpoint import checkpoint
 
 logger = logging.getLogger(__name__)
 
@@ -250,11 +251,12 @@ class BasicsTransformerLM(nn.Module):
 
         for layer in self.layers:
             # (batch size, sequence_length, d_model)
-            x = layer(x)
+            # x = layer(x)
+            x = checkpoint(layer, x, use_reentrant=False)
         # (batch size, sequence_length, d_model)
         x = self.ln_final(x)
         # (batch size, sequence_length, vocab_size)
-        logits = self.lm_head(x)
+        logits = checkpoint(self.lm_head, x, use_reentrant=False)
         return logits
 
     @torch.no_grad()

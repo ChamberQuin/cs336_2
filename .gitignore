@@ -166,3 +166,4 @@ cython_debug/
 .vscode
 *.png
 .python-version
+*.pickle

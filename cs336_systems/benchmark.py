@@ -10,6 +10,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 
 from cs336_systems.cs336_1.model import Transformer
+from cs336_basics.model import BasicsTransformerLM
 from cs336_systems.cs336_1.nn_util import cross_entropy
 from cs336_systems.cs336_1.optimizer import AdamW
 from cs336_systems.util import is_cuda_available
@@ -75,6 +76,11 @@ model_confs = {
 
 def init_lm(d_model, d_ff, num_layers, num_heads, context_length):
     lm = Transformer(VOCAB_SIZE, context_length, d_model, num_layers, num_heads, d_ff, ROPE_THETA, DEVICE)
+    lm.to(DEVICE)
+    return lm
+
+def init_lm_baseline(d_model, d_ff, num_layers, num_heads, context_length):
+    lm = BasicsTransformerLM(VOCAB_SIZE, context_length, d_model, num_layers, num_heads, d_ff, ROPE_THETA)
     lm.to(DEVICE)
     return lm
 
@@ -215,32 +221,39 @@ def benchmark_mixed_precision():
 
 def benchmark_memory():
     model_conf = deepcopy(small_model_conf)
-    context_length = 128
+    context_length = 2048
     model_conf["context_length"] = context_length
     
-    lm = init_lm(**model_conf)
+    # lm = init_lm(**model_conf)
+    lm = init_lm_baseline(**model_conf)
     optimizer = AdamW(lm.parameters())
     
     x = generate_batch(context_length)
     y = generate_batch(context_length)
 
-    for _ in range(1):
-        y_pred = lm.forward(x)
-        loss = cross_entropy(y_pred, y)
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
+    # for _ in range(1):
+    #     y_pred = lm.forward(x)
+    #     loss = cross_entropy(y_pred, y)
+    #     optimizer.zero_grad()
+    #     loss.backward()
+    #     optimizer.step()
     
     torch.cuda.memory._record_memory_history(max_entries = 1000000)
-    with torch.autocast(device_type=DEVICE, dtype=torch.bfloat16):
-        for _ in range(3):
+    ctx = torch.autocast(device_type=DEVICE, dtype=torch.bfloat16)
+    # ctx = nullcontext()
+    for _ in range(3):
+        with ctx:
             y_pred = lm.forward(x)
             loss = cross_entropy(y_pred, y)
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
 
-    torch.cuda.memory._dump_snapshot("memory_snapshot_small.pickle")
+        # 仍然能使用混合精度，因为退出 autocast 只是停止自动选择精度，不改变 forward 阶段已有 tensor 的 dtype，也不会撤销 forward 中发生的类型转换。
+        loss.backward()
+        optimizer.step()
+        optimizer.zero_grad()
+
+        # weight_new, optimizer_state_new = optimizer_fn(grad, optimizer_state_old, weight_old)
+
+    torch.cuda.memory._dump_snapshot("memory_small_2048.pickle")
     torch.cuda.memory._record_memory_history(enabled=None)
 
 def swap_scaled_dot_product_attention():
