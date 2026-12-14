@@ -178,6 +178,7 @@ version = "26.1.4"
 source = { editable = "." }
 dependencies = [
     { name = "cs336-basics" },
+    { name = "einx" },
     { name = "humanfriendly" },
     { name = "matplotlib" },
     { name = "numpy" },
@@ -195,6 +196,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "cs336-basics", editable = "cs336-basics" },
+    { name = "einx", specifier = ">=0.4.3" },
     { name = "humanfriendly" },
     { name = "matplotlib" },
     { name = "numpy" },
