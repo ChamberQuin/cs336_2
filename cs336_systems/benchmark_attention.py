@@ -10,6 +10,7 @@ from cs336_systems.cs336_1.model import scaled_dot_product_attention
 DEVICE = 'cuda'
 PRINT_VERBOSE = False
 MB = 1024**2
+ENABLE_COMPILE = False
 
 class NaiveSelfAttention(nn.Module):
     def __init__(self):
@@ -44,7 +45,10 @@ def benchmark_backward(d_h, seq_len):
     V = torch.rand(seq_len, d_h, device=device, requires_grad=True)
 
     attention = NaiveSelfAttention()
-    attention = torch.compile(attention)
+    # 禁用 compiler 复用内存空间，否则不能开 retain_graph 对同一个 loss 多次求求导
+    if ENABLE_COMPILE:
+        torch._functorch.config.donated_buffer = False
+        attention = torch.compile(attention)
     attention = attention.to(device)
 
     y = attention(Q, K, V)
@@ -74,9 +78,8 @@ def benchmark_forward(d_h, seq_len):
     V = torch.rand(seq_len, d_h, device=device)
 
     attention = NaiveSelfAttention()
-    # 禁用 compiler 复用内存空间，否则不能开 retain_graph 对同一个 loss 多次求求导
-    torch._functorch.config.donated_buffer = False
-    attention = torch.compile(attention)
+    if ENABLE_COMPILE:
+        attention = torch.compile(attention)
     attention = attention.to(device)
 
     def forward():
