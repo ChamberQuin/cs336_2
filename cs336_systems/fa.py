@@ -73,7 +73,61 @@ class PyTorchFlashAttention(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        raise NotImplementedError
+        Q, K, V, O, L = ctx.saved_tensors
+        d_o: Tensor[Float, "b q d"] = grad_output
+
+        batch, t_q, b_q, d = Q.shape
+        t_k = K.shape[1]
+
+        d_o = rearrange(d_o, "... (t_q b_q) d -> ... t_q b_q d", t_q=t_q, b_q=B_q)
+        O = rearrange(O, "... (t_q b_q) d -> ... t_q b_q d", t_q=t_q, b_q=B_q)
+        L = rearrange(L, "... (t_q b_q) -> ... t_q b_q", t_q=t_q, b_q=B_q)
+        D = (O * d_o).sum(dim=-1)
+
+        d_q = torch.zeros((batch, t_q, b_q, d))
+        d_k = torch.zeros((batch, t_k, B_k, d))
+        d_v = torch.zeros((batch, t_k, B_k, d))
+
+        scale_factor = math.sqrt(d)
+
+        for batch_idx in range(batch):
+            for j in range(t_k):
+                k_j = K[batch_idx][j]
+                v_j = V[batch_idx][j]
+                d_k_j = torch.zeros((B_k, d))
+                d_v_j = torch.zeros((B_k, d))
+                for i in range(t_q):
+                    q_i = Q[batch_idx][i]
+                    d_o_i = d_o[batch_idx][i]
+                    l_i = L[batch_idx][i]
+                    s_i = einsum(q_i, k_j, " ... q d, ... k d -> ... q k") / scale_factor
+                    p_i = torch.exp(s_i - l_i.unsqueeze(1))
+                    d_v_j = d_v_j + einsum(p_i, d_o_i, "b_q b_k, b_q d -> b_k d")
+                    d_p_i = einsum(d_o_i, v_j, "b_q d, b_k d -> b_q b_k")
+                    d_s_i = p_i * (d_p_i - D[batch_idx][i].unsqueeze(-1))
+                    d_k_j = d_k_j + einsum(d_s_i, q_i, "b_q b_k, b_q d -> b_k d") / scale_factor
+                d_k[batch_idx][j] = d_k[batch_idx][j] + d_k_j
+                d_v[batch_idx][j] = d_v[batch_idx][j] + d_v_j
+
+            for i in range(t_q):
+                q_i = Q[batch_idx][i]
+                d_o_i = d_o[batch_idx][i]
+                d_q_i = torch.zeros((b_q, d))
+                for j in range(t_k):
+                    k_j = K[batch_idx][j]
+                    v_j = V[batch_idx][j]
+                    l_i = L[batch_idx][i]
+                    s_i = einsum(q_i, k_j, " ... q d, ... k d -> ... q k") / scale_factor
+                    p_i = torch.exp(s_i - l_i.unsqueeze(1))
+                    d_p_i = einsum(d_o_i, v_j, "b_q d, b_k d -> b_q b_k")
+                    d_s_i = p_i * (d_p_i - D[batch_idx][i].unsqueeze(-1))
+                    d_q_i = d_q_i + einsum(d_s_i, k_j, "b_q b_k, b_k d -> b_q d") / scale_factor
+                d_q[batch_idx][i] = d_q[batch_idx][i] + d_q_i
+
+        d_q = rearrange(d_q, "... t_q b_q d -> ... (t_q b_q) d")
+        d_k = rearrange(d_k, "... t_k b_k d -> ... (t_k b_k) d")
+        d_v = rearrange(d_v, "... t_k b_k d -> ... (t_k b_k) d")
+        return d_q, d_k, d_v, None
 
 @triton.jit
 def flash_fwd_kernel(
@@ -142,11 +196,11 @@ def flash_fwd_kernel(
 
         row_max = tl.max(attn_score, axis=1)
         new_max = tl.maximum(m_i, row_max)
-        p = tl.exp(attn_score - new_max)
+        p = tl.exp(attn_score - new_max[:,None])
         scale_factor = tl.exp(m_i - new_max)
         l_i = scale_factor * l_i + tl.sum(p, axis=1)
         p = p.to(V_block_ptr.type.element_ty)
-        o_i = scale_factor[:,None] * l_i + tl.dot(p, V, allow_tf32=False)
+        o_i = scale_factor[:,None] * o_i + tl.dot(p, V, allow_tf32=False)
         m_i = new_max
 
         K_block_ptr = K_block_ptr.advance((K_TILE_SIZE, 0))
